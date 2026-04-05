@@ -5,9 +5,10 @@
 ## 特点
 
 - **VLESS + Reality 协议** — 目前抗 GFW 封锁最强的方案，无需域名和证书
+- **Cloudflare Tunnel 备选** — 无需公网 IP、无需端口转发，出口仍是家庭原生 IP
 - **全自动运行** — 开机自启 Xray、UPnP 自动端口映射、DDNS 自动更新、看门狗自动恢复
 - **即插即用** — 在中国预配置完成，到美国插上网线即可工作
-- **美国家庭 IP 出口** — 直连方案，出口 IP 就是你家宽带的真实 IP
+- **美国家庭 IP 出口** — 无论直连还是 Tunnel 方案，出口 IP 都是你家宽带的真实 IP
 
 ## 硬件需求
 
@@ -243,15 +244,124 @@ ssh -o ProxyCommand="nc -x 127.0.0.1:10808 %h %p" root@玩客云内网IP
 
 ---
 
+## Cloudflare Tunnel 方案（无需公网 IP）
+
+如果你的网络没有公网 IP（运营商 NAT），或者路由器不支持端口转发/UPnP，可以使用 Cloudflare Tunnel 方案。
+
+### 工作原理
+
+```
+中国手机/电脑 --> Cloudflare --> 隧道 --> 美国家里设备(Xray) --> 美国互联网
+                                                                  ↑
+                                                             出口是家庭IP ✅
+```
+
+Cloudflare Tunnel 只是传输通道，Xray 从设备本地出去访问目标网站，**出口 IP 仍然是你的家庭原生 IP**。
+
+### 与直连方案的区别
+
+| | 直连 Reality | Cloudflare Tunnel |
+|--|-------------|-------------------|
+| 需要公网 IP | 是 | **否** |
+| 需要端口转发 | 是（UPnP 自动） | **否** |
+| 出口 IP | 家庭 IP ✅ | 家庭 IP ✅ |
+| 速度 | 快（一跳） | 稍慢（多一跳） |
+| 传输协议 | TCP + Reality | WebSocket + TLS |
+| 抗封锁 | 强 | 强 |
+
+### 部署 Cloudflare Tunnel
+
+#### 1. 安装 cloudflared
+
+```bash
+# ARM64 (aarch64)
+curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+# ARMv7 (玩客云)
+curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm
+chmod +x /usr/local/bin/cloudflared
+```
+
+#### 2. 登录授权
+
+```bash
+cloudflared tunnel login
+# 浏览器打开给出的链接，选择域名授权
+```
+
+#### 3. 创建隧道
+
+```bash
+cloudflared tunnel create my-proxy
+# 记下输出的 Tunnel ID 和 credentials 文件路径
+```
+
+#### 4. 修改 Xray 配置为 WebSocket
+
+使用 [config/xray-config-ws.json](config/xray-config-ws.json) 替换原配置：
+
+```bash
+cp /usr/local/etc/xray/config.json /usr/local/etc/xray/config.json.reality.bak
+cp config/xray-config-ws.json /usr/local/etc/xray/config.json
+# 编辑替换 YOUR_UUID
+nano /usr/local/etc/xray/config.json
+systemctl restart xray
+```
+
+#### 5. 配置 cloudflared
+
+```bash
+cat > ~/.cloudflared/config.yml << EOF
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /root/.cloudflared/YOUR_TUNNEL_ID.json
+
+ingress:
+  - hostname: your.domain.com
+    service: http://127.0.0.1:8443
+  - service: http_status:404
+EOF
+```
+
+#### 6. 关联域名并启动
+
+```bash
+cloudflared tunnel route dns my-proxy your.domain.com
+cloudflared service install
+systemctl start cloudflared
+```
+
+### Tunnel 方案客户端参数
+
+| 参数 | 值 |
+|------|-----|
+| 协议 | VLESS |
+| 地址 | your.domain.com |
+| 端口 | **443** |
+| UUID | 安装时生成的 UUID |
+| 流控 | （留空） |
+| 传输 | **ws** |
+| 路径 | **/proxy** |
+| 安全 | **tls** |
+| SNI | **your.domain.com** |
+
+### 分享链接格式
+
+```
+vless://YOUR_UUID@your.domain.com:443?encryption=none&security=tls&sni=your.domain.com&type=ws&path=%2Fproxy#My-Proxy
+```
+
+---
+
 ## 方案对比
 
-| 方案 | 抗封锁 | 需要域名 | 需要端口转发 | 出口 IP | 速度 |
-|------|--------|----------|-------------|---------|------|
-| **VLESS+Reality（本方案）** | **强** | **否** | **UPnP自动** | **家庭IP** | **快** |
-| Shadowsocks | 差 | 否 | 是 | 家庭IP | 快 |
+| 方案 | 抗封锁 | 需要公网IP | 需要端口转发 | 出口 IP | 速度 |
+|------|--------|-----------|-------------|---------|------|
+| **VLESS+Reality（直连）** | **强** | **是** | **UPnP自动** | **家庭IP** | **快** |
+| **VLESS+WS+Tunnel（备选）** | **强** | **否** | **否** | **家庭IP** | **中** |
+| Shadowsocks | 差 | 是 | 是 | 家庭IP | 快 |
 | VMess+WS+TLS | 中 | 是 | 是 | 家庭IP | 中 |
-| Cloudflare Tunnel | 强 | 是 | 否 | CDN IP | 中 |
-| WireGuard | 差(UDP) | 否 | 是 | 家庭IP | 最快 |
+| WireGuard | 差(UDP) | 是 | 是 | 家庭IP | 最快 |
+
+> **建议：** 优先使用直连 Reality 方案（速度快），如果没有公网 IP 则使用 Cloudflare Tunnel 备选方案。两种方案出口 IP 都是家庭原生 IP。
 
 ## License
 
